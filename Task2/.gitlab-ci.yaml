@@ -1,0 +1,232 @@
+stages:
+  - validate
+  - plan
+  - apply
+  - destroy
+
+variables:
+  TF_VERSION: "1.5.7"
+  
+  TF_ROOT: ${CI_PROJECT_DIR}
+  
+  TF_PLUGIN_CACHE_DIR: ${CI_PROJECT_DIR}/.terraform.d/plugin-cache
+
+validate:
+  stage: validate
+  image: hashicorp/terraform:${TF_VERSION}
+  before_script:
+    - apk add --no-cache bash curl jq
+    - mkdir -p ${TF_PLUGIN_CACHE_DIR}
+  script:
+    - terraform fmt -check -recursive
+    - terraform init -backend=false
+    - terraform validate
+  only:
+    - merge_requests
+    - main
+    - develop
+
+.plan_template: &plan_definition
+  stage: plan
+  image: hashicorp/terraform:${TF_VERSION}
+  before_script:
+    - apk add --no-cache bash curl jq
+    - mkdir -p ${TF_PLUGIN_CACHE_DIR}
+    - |
+      cat > backend_override.tf << EOF
+      terraform {
+        backend "s3" {
+          endpoint   = "https://storage.yandexcloud.net"
+          bucket     = "terraform-state-bucket"      
+          region     = "ru-central1"
+          key        = "envs/${ENVIRONMENT}/terraform.tfstate"
+          encrypt    = true
+          
+          dynamodb_table = "terraform-state-lock"
+          
+          skip_credentials_validation = true
+          skip_region_validation      = true
+          skip_requesting_account_id  = true
+          skip_s3_checksum            = true
+        }
+      }
+      EOF
+  script:
+    - terraform init -reconfigure
+    - |
+      terraform plan \
+        -var-file="envs/${ENVIRONMENT}/terraform.tfvars" \
+        -var="environment=${ENVIRONMENT}" \
+        -out=plan.tfplan \
+        -input=false
+    - terraform show -json plan.tfplan > plan.json
+  artifacts:
+    paths:
+      - plan.tfplan
+      - plan.json
+    expire_in: 7 days
+    when: always
+  only:
+    - merge_requests
+    - main
+    - develop
+
+plan:dev:
+  <<: *plan_definition
+  variables:
+    ENVIRONMENT: dev
+  only:
+    - merge_requests
+    - develop
+
+plan:stage:
+  <<: *plan_definition
+  variables:
+    ENVIRONMENT: stage
+  only:
+    - merge_requests
+    - main
+
+plan:prod:
+  <<: *plan_definition
+  variables:
+    ENVIRONMENT: prod
+  only:
+    - main
+  when: manual
+
+.apply_template: &apply_definition
+  stage: apply
+  image: hashicorp/terraform:${TF_VERSION}
+  before_script:
+    - apk add --no-cache bash curl jq
+    - mkdir -p ${TF_PLUGIN_CACHE_DIR}
+    - |
+      cat > backend_override.tf << EOF
+      terraform {
+        backend "s3" {
+          endpoint   = "https://storage.yandexcloud.net"
+          bucket     = "terraform-state-bucket"      
+          region     = "ru-central1"
+          key        = "envs/${ENVIRONMENT}/terraform.tfstate"
+          encrypt    = true
+          
+          dynamodb_table = "terraform-state-lock"
+          
+          skip_credentials_validation = true
+          skip_region_validation      = true
+          skip_requesting_account_id  = true
+          skip_s3_checksum            = true
+        }
+      }
+      EOF
+  script:
+    - terraform init -reconfigure
+    - terraform apply -auto-approve plan.tfplan
+  dependencies:
+    - plan:${ENVIRONMENT}
+  only:
+    - main
+  when: manual
+
+apply:dev:
+  <<: *apply_definition
+  variables:
+    ENVIRONMENT: dev
+
+apply:stage:
+  <<: *apply_definition
+  variables:
+    ENVIRONMENT: stage
+
+apply:prod:
+  variables:
+    ENVIRONMENT: prod
+  only:
+    - main
+  when: manual
+  before_script:
+    - apk add --no-cache bash curl jq
+    - mkdir -p ${TF_PLUGIN_CACHE_DIR}
+    - |
+      cat > backend_override.tf << EOF
+      terraform {
+        backend "s3" {
+          endpoint   = "https://storage.yandexcloud.net"
+          bucket     = "terraform-state-bucket"      
+          region     = "ru-central1"
+          key        = "envs/${ENVIRONMENT}/terraform.tfstate"
+          encrypt    = true
+          
+          dynamodb_table = "terraform-state-lock"
+          
+          skip_credentials_validation = true
+          skip_region_validation      = true
+          skip_requesting_account_id  = true
+          skip_s3_checksum            = true
+        }
+      }
+      EOF
+    - echo "WARNING!!! You are about to apply changes to PRODUCTION environment!"
+    - echo "Type 'APPLY' to continue:"
+    - read -r confirmation
+    - |
+      if [ "$confirmation" != "APPLY" ]; then
+        echo "Apply cancelled"
+        exit 1
+      fi
+
+.destroy_template: &destroy_definition
+  stage: destroy
+  image: hashicorp/terraform:${TF_VERSION}
+  before_script:
+    - apk add --no-cache bash curl jq
+    - mkdir -p ${TF_PLUGIN_CACHE_DIR}
+    - |
+      cat > backend_override.tf << EOF
+      terraform {
+        backend "s3" {
+          endpoint   = "https://storage.yandexcloud.net"
+          bucket     = "terraform-state-bucket"      
+          region     = "ru-central1"
+          key        = "envs/${ENVIRONMENT}/terraform.tfstate"
+          encrypt    = true
+          
+          dynamodb_table = "terraform-state-lock"
+          
+          skip_credentials_validation = true
+          skip_region_validation      = true
+          skip_requesting_account_id  = true
+          skip_s3_checksum            = true
+        }
+      }
+      EOF
+  script:
+    - terraform init -reconfigure
+    - terraform destroy -auto-approve -var-file="envs/dev/terraform.tfvars"
+  dependencies:
+    - plan:${ENVIRONMENT}
+  when: manual
+
+destroy:dev:
+  <<: *destroy_definition
+  variables:
+    ENVIRONMENT: dev  
+  only:
+    - develop
+    - main
+
+destroy:prod:
+  <<: *destroy_definition
+  variables:
+    ENVIRONMENT: prod  
+  only:
+    - main
+
+destroy:stage:
+  <<: *destroy_definition
+  variables:
+    ENVIRONMENT: stage  
+  only:
+    - develop
+    - main
